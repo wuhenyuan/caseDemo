@@ -12,6 +12,13 @@ export default defineConfig({
       "@shaders": path.resolve(__dirname, "../../packages/shaders/src"),
     },
   },
+  optimizeDeps: {
+    include: [
+      "three",
+      "three/examples/jsm/misc/GPUComputationRenderer.js",
+      "three/addons/misc/GPUComputationRenderer.js",
+    ],
+  },
   server: {
     port: 5173,
     open: true,

@@ -2,6 +2,7 @@ import * as THREE from "three";
 import type { IRenderer } from "@core/interfaces/IRenderer";
 import type { IEffect } from "@core/effects/IEffect";
 import type { IController } from "@core/controllers/IController";
+import { SimpleRenderGraph } from "./render-graph/SimpleRenderGraph";
 
 export class ThreeRenderer implements IRenderer {
   private scene: THREE.Scene;
@@ -12,6 +13,7 @@ export class ThreeRenderer implements IRenderer {
   private clock: THREE.Clock;
   private cube: THREE.Mesh;
   private controller: IController | null = null;
+  private renderGraph: SimpleRenderGraph | null = null;
 
   constructor() {
     this.scene = new THREE.Scene();
@@ -45,7 +47,16 @@ export class ThreeRenderer implements IRenderer {
       if (this.controller) {
         this.controller.update(delta);
       }
-      this.renderer.render(this.scene, this.camera);
+      if (this.renderGraph) {
+        this.renderGraph.execute({
+          renderer: this.renderer,
+          scene: this.scene,
+          camera: this.camera,
+          deltaSeconds: delta,
+        } as any);
+      } else {
+        this.renderer.render(this.scene, this.camera);
+      }
       this.animationHandle = window.requestAnimationFrame(animate);
     };
     this.animationHandle = window.requestAnimationFrame(animate);
@@ -113,9 +124,17 @@ export class ThreeRenderer implements IRenderer {
     return this.renderer.domElement;
   }
 
+  getWebGLRenderer(): THREE.WebGLRenderer {
+    return this.renderer;
+  }
+
   setController(controller: IController | null): void {
     if (this.controller) this.controller.detach();
     this.controller = controller;
     if (this.controller) this.controller.attach();
+  }
+
+  setRenderGraph(graph: SimpleRenderGraph | null): void {
+    this.renderGraph = graph;
   }
 }

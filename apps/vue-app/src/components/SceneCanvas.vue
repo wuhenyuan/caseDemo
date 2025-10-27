@@ -11,6 +11,7 @@ import {
   SpinEffect,
 } from "@three-sdk/effects/SpinEffect";
 import { OrbitControlsController } from "@three-sdk/controllers/OrbitControlsController";
+import { SimpleRenderGraph, ClearPass, ScenePass } from "@three-sdk";
 
 const props = defineProps<{
   backend: "three";
@@ -70,6 +71,12 @@ onMounted(() => {
   if (!containerRef.value) return;
   renderer = new ThreeRenderer();
   renderer.mount(containerRef.value);
+  // setup a minimal render graph: clear + scene
+  const graph = new SimpleRenderGraph();
+  graph.addPass(new ClearPass(0x202124));
+  graph.addPass(new ScenePass());
+  graph.compile();
+  renderer.setRenderGraph(graph);
   mountEffects();
   mountController();
   renderer.start();
