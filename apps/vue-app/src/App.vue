@@ -1,11 +1,11 @@
 <template>
   <div class="app">
-    <DemoDepthReuse />
+    <DemoWaterMaterial />
   </div>
 </template>
 
 <script setup lang="ts">
-import DemoDepthReuse from "./pages/DemoDepthReuse.vue";
+import DemoWaterMaterial from "./pages/DemoWaterMaterial.vue";
 </script>
 
 <style>
