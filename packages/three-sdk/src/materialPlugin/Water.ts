@@ -30,6 +30,12 @@ export class WaterPlugin extends MaterialPluginBase {
   }
 
   override getUniforms() {
+    console.log("[WaterPlugin] getUniforms", {
+      ramp: !!this.rampTexture,
+      foam0: !!this.level0FoamTexture,
+      foam1: !!this.level1FoamTexture,
+      deltaZ: !!this.deltaZTexture,
+    });
     return {
       uniforms: [
         {

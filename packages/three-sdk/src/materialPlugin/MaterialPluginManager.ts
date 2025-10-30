@@ -121,6 +121,11 @@ export class MaterialPluginManager {
     for (const plugin of this.plugins) {
       const bundle = plugin.getUniforms();
       if (!bundle) continue;
+      console.log(
+        "[MaterialPluginManager] injectUniforms",
+        plugin.constructor?.name,
+        bundle.uniforms.map((u) => u.name)
+      );
       this.applyUniformBundle(parameters, bundle);
     }
   }
@@ -174,6 +179,8 @@ export class MaterialPluginManager {
         `${fragmentDecls.join("\n")}\n#define ADDITIONAL_FRAGMENT_DECLARATIONS`
       );
     }
+    console.log("[MaterialPluginManager] vertexDecls", vertexDecls);
+    console.log("[MaterialPluginManager] fragmentDecls", fragmentDecls);
   }
 
   private resolveUniformType(type: number | string): string {

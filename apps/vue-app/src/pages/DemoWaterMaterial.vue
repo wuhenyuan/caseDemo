@@ -126,6 +126,7 @@ onMounted(() => {
     attach() {},
     update(delta) {
       if (!waterMaterial) return;
+      waterMaterial.secondsSinceCreated += delta;
       const manager = waterMaterial.userData.pluginManager;
       const flow = manager?.getPluginByType<WaterFlowPlugin>(
         WaterFlowPlugin.type
@@ -134,7 +135,7 @@ onMounted(() => {
         WaterRipplingPlugin.type
       );
       if (flow) flow.setSpeed(flowSpeed.value);
-      if (ripple) ripple.speed = ripplingSpeed.value;
+      if (ripple) ripple.setSpeed(ripplingSpeed.value);
     },
     detach() {},
   });

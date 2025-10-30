@@ -87,6 +87,10 @@ export class MeshWaterMaterial extends MeshStandardMaterial {
   readonly rampTexture: CanvasTexture;
   private readonly ctx: CanvasRenderingContext2D | null;
 
+  readonly defaultFlowMap: Texture;
+  readonly level0FoamTexture: Texture;
+  readonly level1FoamTexture: Texture;
+
   private pluginContext: MaterialPluginContext | null = null;
   private pluginObject: unknown;
   private pluginManager?: MaterialPluginManager;
@@ -116,6 +120,9 @@ export class MeshWaterMaterial extends MeshStandardMaterial {
     this.pluginObject = pluginObject;
 
     this.textures = this.prepareTextures(textures);
+    this.defaultFlowMap = this.textures.flowMap;
+    this.level0FoamTexture = this.textures.foamLevel0;
+    this.level1FoamTexture = this.textures.foamLevel1;
 
     const canvas = document.createElement("canvas");
     canvas.width = 32;
@@ -245,14 +252,14 @@ export class MeshWaterMaterial extends MeshStandardMaterial {
     }
 
     if (this.waterFlowPlugin) {
-      this.waterFlowPlugin.flowMap = this.textures.flowMap;
+      this.waterFlowPlugin.flowMap = this.defaultFlowMap;
       this.waterFlowPlugin.setUseFlowMap(true);
     }
 
     if (this.waterPlugin) {
       this.waterPlugin.foamWidth = this._foamWidth;
-      this.waterPlugin.level0FoamTexture = this.textures.foamLevel0;
-      this.waterPlugin.level1FoamTexture = this.textures.foamLevel1;
+      this.waterPlugin.level0FoamTexture = this.level0FoamTexture;
+      this.waterPlugin.level1FoamTexture = this.level1FoamTexture;
       this.waterPlugin.rampTexture = this.rampTexture;
     }
 
