@@ -1,4 +1,5 @@
 import type { Material } from "three";
+import { Matrix3 as Matrix3Class } from "three";
 
 import { MaterialPluginBase } from "./MaterialPluginBase";
 import type { MaterialPluginContext, ShaderStage } from "./types";
@@ -10,7 +11,11 @@ export class WaterRipplingPlugin extends MaterialPluginBase {
   private rainStrength = 0;
   private speed = 0.003;
 
-  constructor(context: MaterialPluginContext, material: Material) {
+  constructor(
+    context: MaterialPluginContext,
+    material: Material,
+    _object?: unknown
+  ) {
     super(context, material, "WaterRipplingPlugin", 998, {
       WATERRIPPLING: false,
     });
@@ -40,21 +45,22 @@ export class WaterRipplingPlugin extends MaterialPluginBase {
           name: "iTime_WaterRippling",
           type: 1,
           value: () => this.secondsSinceCreated,
-          stages: ["fragment"],
+          stages: ["fragment"] as ShaderStage[],
         },
         {
           name: "rainStrength_WaterRippling",
           type: 1,
           value: () => this.rainStrength,
-          stages: ["fragment"],
+          stages: ["fragment"] as ShaderStage[],
         },
         {
           name: "cameraNormalMatrix",
           type: 9,
-          value: () =>
-            this.context.camera.matrixWorldInverse.clone().invert()
-              .normalMatrix,
-          stages: ["fragment"],
+          value: () => {
+            const m = new Matrix3Class();
+            return m.getNormalMatrix(this.context.camera.matrixWorldInverse);
+          },
+          stages: ["fragment"] as ShaderStage[],
         },
       ],
     };

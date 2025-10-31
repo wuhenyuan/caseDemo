@@ -12,6 +12,8 @@ import {
 import defaultFlowMapUrl from "../assets/water/defaultFlowMap.png";
 import level0FoamTextureUrl from "../assets/water/level0FoamTexture.jpg";
 import level1FoamTextureUrl from "../assets/water/level1FoamTexture.png";
+import waterMapUrl from "../assets/water/waterMap.png";
+import waterNormalUrl from "../assets/water/waterNormal.jpg";
 import { RegisterMaterialPlugin } from "../materialPlugin/RegisterMaterialPlugin";
 import type { MaterialPluginContext } from "../materialPlugin";
 import type { MaterialPluginManager } from "../materialPlugin/MaterialPluginManager";
@@ -20,12 +22,25 @@ import { ChannelColorStrengthPlugin } from "../materialPlugin/ChannelColorStreng
 import { WaterFlowPlugin } from "../materialPlugin/WaterFlow";
 import { WaterRipplingPlugin } from "../materialPlugin/WaterRippling";
 import { WaterPlugin } from "../materialPlugin/Water";
-import waterVertexDefs from "@shaders/water/waterVertexDefs.glsl?raw";
-import waterVertexMainEnd from "@shaders/water/waterVertexMainEnd.glsl?raw";
-import waterFragmentDefs from "@shaders/water/waterFragmentDefs.glsl?raw";
-import waterFragmentMainBegin from "@shaders/water/waterFragmentMainBegin.glsl?raw";
-import waterFragmentNormalMapAfter from "@shaders/water/waterFragmentNormalMapAfter.glsl?raw";
+// Compose vertex main end from plugin pieces to avoid path-based includes
 import waterFragmentMapBefore from "@shaders/water/plugins/Water/fragmentMapBefore.glsl?raw";
+
+// Compose shader chunks by concatenating plugin pieces to avoid invalid GLSL #include paths
+import wf_vertexDefs from "@shaders/water/plugins/WaterFlow/vertexDefinitions.glsl?raw";
+import w_vertexDefs from "@shaders/water/plugins/Water/vertexDefinitions.glsl?raw";
+import wr_vertexDefs from "@shaders/water/plugins/WaterRippling/vertexDefinitions.glsl?raw";
+
+import wf_fragmentDefs from "@shaders/water/plugins/WaterFlow/fragmentDefinitions.glsl?raw";
+import w_fragmentDefs from "@shaders/water/plugins/Water/fragmentDefinitions.glsl?raw";
+import wr_fragmentDefs from "@shaders/water/plugins/WaterRippling/fragmentDefinitions.glsl?raw";
+import waterFragmentHeightMod from "@shaders/water/waterFragmentHeightMod.glsl?raw";
+
+import wf_fragmentMainBegin from "@shaders/water/plugins/WaterFlow/fragmentMainBegin.glsl?raw";
+import wf_fragmentNormalMapAfter from "@shaders/water/plugins/WaterFlow/fragmentNormalMapAfter.glsl?raw";
+import wr_fragmentNormalMapAfter from "@shaders/water/plugins/WaterRippling/fragmentNormalMapAfter.glsl?raw";
+import wf_vertexMainEnd from "@shaders/water/plugins/WaterFlow/vertexMainEnd.glsl?raw";
+import w_vertexMainEnd from "@shaders/water/plugins/Water/vertexMainEnd.glsl?raw";
+import wr_vertexMainEnd from "@shaders/water/plugins/WaterRippling/vertexMainEnd.glsl?raw";
 
 const WATER_SHADER_INITIALISED = Symbol.for("__water_shader_injected__");
 const shaderChunkAny = ShaderChunk as unknown as Record<string, unknown> & {
@@ -34,12 +49,20 @@ const shaderChunkAny = ShaderChunk as unknown as Record<string, unknown> & {
 
 if (!shaderChunkAny[WATER_SHADER_INITIALISED]) {
   shaderChunkAny[WATER_SHADER_INITIALISED] = true;
-  ShaderChunk["water_vertex_definitions"] = waterVertexDefs;
-  ShaderChunk["water_vertex_main_end"] = waterVertexMainEnd;
-  ShaderChunk["water_fragment_definitions"] = waterFragmentDefs;
-  ShaderChunk["water_fragment_main_begin"] = waterFragmentMainBegin;
-  ShaderChunk["water_fragment_normalmap_after"] = waterFragmentNormalMapAfter;
-  ShaderChunk["water_fragment_map_before"] = waterFragmentMapBefore;
+
+  const composedVertexDefs = `${wf_vertexDefs}\n${w_vertexDefs}\n${wr_vertexDefs}`;
+  const composedFragmentDefs = `${wf_fragmentDefs}\n${w_fragmentDefs}\n${wr_fragmentDefs}\n${waterFragmentHeightMod}`;
+  const composedFragmentNormalAfter = `${wf_fragmentNormalMapAfter}\n${wr_fragmentNormalMapAfter}`;
+  const composedVertexMainEnd = `${wf_vertexMainEnd}\n${w_vertexMainEnd}\n${wr_vertexMainEnd}`;
+
+  shaderChunkAny["water_vertex_definitions"] = composedVertexDefs;
+  shaderChunkAny["water_vertex_main_end"] = composedVertexMainEnd;
+  shaderChunkAny["water_fragment_definitions"] = composedFragmentDefs;
+  shaderChunkAny["water_fragment_main_begin"] = wf_fragmentMainBegin;
+  shaderChunkAny["water_fragment_normalmap_after"] =
+    composedFragmentNormalAfter;
+  shaderChunkAny["water_fragment_map_before"] = waterFragmentMapBefore;
+  console.log(shaderChunkAny.water_fragment_map_before);
 }
 
 RegisterMaterialPlugin.addPlugin(CorePlugin);
@@ -123,6 +146,15 @@ export class MeshWaterMaterial extends MeshStandardMaterial {
     this.defaultFlowMap = this.textures.flowMap;
     this.level0FoamTexture = this.textures.foamLevel0;
     this.level1FoamTexture = this.textures.foamLevel1;
+
+    // Enable STANDARD pipeline base textures
+    const loader = new TextureLoader();
+    const baseMap = loader.load(waterMapUrl);
+    const baseNormal = loader.load(waterNormalUrl);
+    baseMap.wrapS = baseMap.wrapT = RepeatWrapping;
+    baseNormal.wrapS = baseNormal.wrapT = RepeatWrapping;
+    this.map = baseMap;
+    this.normalMap = baseNormal;
 
     const canvas = document.createElement("canvas");
     canvas.width = 32;

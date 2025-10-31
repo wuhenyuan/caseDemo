@@ -18,7 +18,11 @@ export class WaterPlugin extends MaterialPluginBase {
   foamWidth = 0;
   depthEffectFactor = 0.5;
 
-  constructor(context: MaterialPluginContext, material: Material) {
+  constructor(
+    context: MaterialPluginContext,
+    material: Material,
+    _object?: unknown
+  ) {
     super(context, material, "WaterPlugin", 998, {
       WATER: false,
     });
@@ -42,7 +46,7 @@ export class WaterPlugin extends MaterialPluginBase {
           name: "iTime_Water",
           type: 1,
           value: () => this.context.renderer.info.render.frame,
-          stages: ["fragment"],
+          stages: ["fragment"] as ShaderStage[],
         },
         {
           name: "iResolution_Water",
@@ -51,52 +55,55 @@ export class WaterPlugin extends MaterialPluginBase {
             this.context.renderer
               .getSize(resolutionHelper)
               .toArray() as Vector2Tuple,
-          stages: ["fragment"],
+          stages: ["fragment"] as ShaderStage[],
         },
         {
           name: "cameraNearFar_Water",
           type: 2,
           value: () =>
             cameraNearFar
-              .set(this.context.camera.near, this.context.camera.far)
+              .set(
+                (this.context.camera as any).near,
+                (this.context.camera as any).far
+              )
               .toArray() as Vector2Tuple,
-          stages: ["fragment"],
+          stages: ["fragment"] as ShaderStage[],
         },
         {
           name: "foamWidth_Water",
           type: 1,
           value: () => this.foamWidth,
-          stages: ["fragment"],
+          stages: ["fragment"] as ShaderStage[],
         },
         {
           name: "depthEffectFactor_Water",
           type: 1,
           value: () => this.depthEffectFactor,
-          stages: ["fragment"],
+          stages: ["fragment"] as ShaderStage[],
         },
         {
           name: "deltaZSampler_Water",
           type: 455,
           value: () => this.deltaZTexture,
-          stages: ["fragment"],
+          stages: ["fragment"] as ShaderStage[],
         },
         {
           name: "level0FoamSampler_Water",
           type: 455,
           value: () => this.level0FoamTexture,
-          stages: ["fragment"],
+          stages: ["fragment"] as ShaderStage[],
         },
         {
           name: "level1FoamSampler_Water",
           type: 455,
           value: () => this.level1FoamTexture,
-          stages: ["fragment"],
+          stages: ["fragment"] as ShaderStage[],
         },
         {
           name: "rampTexture_Water",
           type: 455,
           value: () => this.rampTexture,
-          stages: ["fragment"],
+          stages: ["fragment"] as ShaderStage[],
         },
       ],
     };

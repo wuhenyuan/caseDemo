@@ -8,7 +8,7 @@ import type {
 } from "./types";
 
 export abstract class MaterialPluginBase {
-  static readonly type = "MaterialPlugin";
+  static readonly type: string = "MaterialPlugin";
 
   protected readonly material: Material;
   protected readonly context: MaterialPluginContext;
@@ -43,7 +43,7 @@ export abstract class MaterialPluginBase {
   // eslint-disable-next-line @typescript-eslint/no-unused-vars
   update(_deltaSeconds: number): void {}
 
-  getCustomCode(_stage: ShaderStage): Record<string, string> | null {
+  getCustomCode(_stage: ShaderStage): Partial<Record<string, string>> | null {
     return null;
   }
 

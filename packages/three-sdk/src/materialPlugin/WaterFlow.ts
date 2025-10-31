@@ -15,7 +15,11 @@ export class WaterFlowPlugin extends MaterialPluginBase {
   flowMap?: Texture;
   flowMapMatrix?: Matrix4;
 
-  constructor(context: MaterialPluginContext, material: Material) {
+  constructor(
+    context: MaterialPluginContext,
+    material: Material,
+    _object?: unknown
+  ) {
     super(context, material, "WaterFlowPlugin", 200, {
       WATERFLOW: false,
       USEFLOWMAP: false,
@@ -52,19 +56,19 @@ export class WaterFlowPlugin extends MaterialPluginBase {
           name: "normalMixLevel_WaterFlow",
           type: 1,
           value: () => this.normalMixLevel,
-          stages: ["fragment"],
+          stages: ["fragment"] as ShaderStage[],
         },
         {
           name: "iTime_WaterFlow",
           type: 1,
           value: () => this.context.renderer.info.render.frame,
-          stages: ["fragment"],
+          stages: ["fragment"] as ShaderStage[],
         },
         {
           name: "speed_WaterFlow",
           type: 1,
           value: () => this.speed,
-          stages: ["fragment"],
+          stages: ["fragment"] as ShaderStage[],
         },
         {
           name: "vFlowTextureMatrix_WaterFlow",
@@ -76,7 +80,7 @@ export class WaterFlowPlugin extends MaterialPluginBase {
           name: "flowmap_WaterFlow",
           type: 455,
           value: () => this.flowMap,
-          stages: ["fragment"],
+          stages: ["fragment"] as ShaderStage[],
         },
       ],
     };

@@ -102,7 +102,7 @@ export class MaterialPluginManager {
     this.material.onBeforeCompile = (
       parameters: WebGLProgramParametersWithUniforms
     ) => {
-      previous?.(parameters);
+      previous?.(parameters, this.context.renderer as any);
       this.injectDefines(parameters);
       this.injectUniforms(parameters);
       this.ensureUniformDeclarations(parameters);
@@ -112,8 +112,9 @@ export class MaterialPluginManager {
   }
 
   private injectDefines(parameters: WebGLProgramParametersWithUniforms): void {
-    for (const entry of this.active) {
-      entry.plugin.prepareDefines(parameters.defines);
+    const defines = (parameters.defines ??= {} as any);
+    for (const plugin of this.plugins) {
+      plugin.prepareDefines(defines);
     }
   }
 
@@ -222,21 +223,100 @@ export class MaterialPluginManager {
     stage: ShaderStage,
     parameters: WebGLProgramParametersWithUniforms
   ): void {
+    // Ensure insertion markers exist in the shader before attempting to inject
+    this.ensureCustomInsertionMarkers(stage, parameters);
     const points = Object.keys(this.codeInjection[stage]);
     if (points.length === 0) return;
 
     for (const point of points) {
       const insertionMarker = `#define ${point}`;
       let shader = parameters[`${stage}Shader`];
-      for (const entry of this.active) {
-        const custom = entry.plugin.getCustomCode(stage);
-        if (!custom || !custom[point]) continue;
+      const snippets: string[] = [];
+      for (const plugin of this.plugins) {
+        const custom = plugin.getCustomCode(stage);
+        const snippet = custom?.[point];
+        if (snippet) snippets.push(snippet);
+      }
+      // Deduplicate identical snippets to avoid redefinitions
+      const unique = Array.from(new Set(snippets));
+      for (const snippet of unique) {
         shader = shader.replace(
           insertionMarker,
-          `\n${custom[point]}\n${insertionMarker}`
+          `\n${snippet}\n${insertionMarker}`
         );
       }
       parameters[`${stage}Shader`] = shader;
     }
+  }
+
+  /**
+   * Insert well-known custom insertion markers into Three.js shaders so that
+   * plugins can reliably inject code at specific locations.
+   */
+  private ensureCustomInsertionMarkers(
+    stage: ShaderStage,
+    parameters: WebGLProgramParametersWithUniforms
+  ): void {
+    let shader = parameters[`${stage}Shader`];
+
+    // 1) Generic custom definitions block before main()
+    if (!shader.includes("#define CUSTOM_DEFINITIONS")) {
+      shader = shader.replace(
+        /void\s+main\s*\(/,
+        `#define CUSTOM_DEFINITIONS\nvoid main(`
+      );
+    }
+
+    // 2) Custom main begin: right after main() opens
+    if (!shader.includes("#define CUSTOM_MAIN_BEGIN")) {
+      shader = shader.replace(
+        /void\s+main\s*\(\)\s*\{/,
+        `void main() {\n#define CUSTOM_MAIN_BEGIN`
+      );
+    }
+
+    // 3) Custom main end: before the end of main()
+    // Heuristic: inject just before the final closing brace of the shader's main
+    // This keeps it late in the pipeline while remaining robust.
+    if (!shader.includes("#define CUSTOM_MAIN_END")) {
+      // Try to place before fog or output stages if present; otherwise before last closing brace
+      const insertionPoints = [
+        /#include\s+<fog_fragment>/,
+        /#include\s+<dithering_fragment>/,
+      ];
+      let inserted = false;
+      if (stage === "fragment") {
+        for (const re of insertionPoints) {
+          if (re.test(shader)) {
+            shader = shader.replace(re, `#define CUSTOM_MAIN_END\n$&`);
+            inserted = true;
+            break;
+          }
+        }
+      }
+      if (!inserted) {
+        shader = shader.replace(/\n}\s*$/m, `\n#define CUSTOM_MAIN_END\n}\n`);
+      }
+    }
+
+    // 4) Fragment-stage specific hooks
+    if (stage === "fragment") {
+      // Before map_fragment
+      if (!shader.includes("#define CUSTOM_FRAGMENT_MAP_BEFORE")) {
+        shader = shader.replace(
+          /#include\s+<map_fragment>/,
+          `#define CUSTOM_FRAGMENT_MAP_BEFORE\n#include <map_fragment>`
+        );
+      }
+      // After normal map processing
+      if (!shader.includes("#define CUSTOM_FRAGMENT_NORMALMAP_AFTER")) {
+        shader = shader.replace(
+          /#include\s+<normal_fragment_maps>/,
+          `#include <normal_fragment_maps>\n#define CUSTOM_FRAGMENT_NORMALMAP_AFTER`
+        );
+      }
+    }
+
+    parameters[`${stage}Shader`] = shader;
   }
 }

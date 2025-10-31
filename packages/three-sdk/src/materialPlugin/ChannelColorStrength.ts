@@ -9,7 +9,11 @@ export class ChannelColorStrengthPlugin extends MaterialPluginBase {
   private albedoStrength = 1;
   private glowIntensity = 1;
 
-  constructor(context: MaterialPluginContext, material: Material) {
+  constructor(
+    context: MaterialPluginContext,
+    material: Material,
+    _object?: unknown
+  ) {
     super(context, material, "ChannelColorStrengthPlugin", 200, {
       CHANNELCOLORSTRENGTH: false,
     });
@@ -35,13 +39,13 @@ export class ChannelColorStrengthPlugin extends MaterialPluginBase {
           name: "albedoStrength_CHANNELCOLORSTRENGTH",
           type: 1,
           value: () => this.albedoStrength,
-          stages: ["fragment"],
+          stages: ["fragment"] as ShaderStage[],
         },
         {
           name: "glowIntensity_CHANNELCOLORSTRENGTH",
           type: 1,
           value: () => this.glowIntensity,
-          stages: ["fragment"],
+          stages: ["fragment"] as ShaderStage[],
         },
       ],
     };
@@ -50,10 +54,10 @@ export class ChannelColorStrengthPlugin extends MaterialPluginBase {
   override getCustomCode(stage: ShaderStage) {
     if (stage === "fragment") {
       return {
-        CUSTOM_MAIN_BEGIN: `
+        CUSTOM_FRAGMENT_MAP_BEFORE: `
           #ifdef CHANNELCOLORSTRENGTH
-            diffuse *= albedoStrength_CHANNELCOLORSTRENGTH;
-            emissive *= glowIntensity_CHANNELCOLORSTRENGTH;
+            diffuseColor.rgb *= albedoStrength_CHANNELCOLORSTRENGTH;
+            totalEmissiveRadiance *= glowIntensity_CHANNELCOLORSTRENGTH;
           #endif
         `,
       };

@@ -114,6 +114,8 @@ onMounted(() => {
   waterMaterial.metadata.glowIntensity = glowIntensity.value;
   waterMaterial.rainStrength = rainStrength.value;
 
+  window.water = waterMaterial;
+
   const plane = new THREE.Mesh(
     new THREE.PlaneGeometry(WATER_SIZE, WATER_SIZE, 64, 64),
     waterMaterial
