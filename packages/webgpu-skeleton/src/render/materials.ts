@@ -28,7 +28,9 @@ export interface MaterialGPU {
  * };
  */
 export function uploadMaterials(device: GPUDevice, materials: PbrMaterial[]): MaterialGPU {
-  const stride = 4 * 4 * 2 + 4 * 4 * 2; // 两个vec4f + 两个vec4u32 = 64 bytes
+  // Material 结构（std430-like，vec4 对齐）：
+  // 3 * vec4<f32> + 2 * vec4<u32> = 5 * 16 = 80 bytes
+  const stride = 5 * 16;
   const arrayBuffer = new ArrayBuffer(materials.length * stride);
   const f32 = new Float32Array(arrayBuffer);
   const u32 = new Uint32Array(arrayBuffer);
@@ -43,11 +45,11 @@ export function uploadMaterials(device: GPUDevice, materials: PbrMaterial[]): Ma
     );
     // tex indices pack
     const uBase = (idx * stride) / 4;
-    u32[uBase + 12] = m.baseColorTexture ?? 0u;
-    u32[uBase + 13] = m.metallicRoughnessTexture ?? 0u;
-    u32[uBase + 14] = m.normalTexture ?? 0u;
-    u32[uBase + 15] = m.emissiveTexture ?? 0u;
-    u32[uBase + 16] = m.occlusionTexture ?? 0u;
+    u32[uBase + 12] = m.baseColorTexture ?? 0;
+    u32[uBase + 13] = m.metallicRoughnessTexture ?? 0;
+    u32[uBase + 14] = m.normalTexture ?? 0;
+    u32[uBase + 15] = m.emissiveTexture ?? 0;
+    u32[uBase + 16] = m.occlusionTexture ?? 0;
   });
 
   const buffer = device.createBuffer({

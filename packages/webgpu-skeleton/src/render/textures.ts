@@ -5,6 +5,7 @@
 export class TextureTable {
   private views: GPUTextureView[] = [];
   private capacity: number;
+  private defaultView!: GPUTextureView;
 
   constructor(private readonly device: GPUDevice, capacity = 16) {
     this.capacity = capacity;
@@ -20,7 +21,8 @@ export class TextureTable {
       { bytesPerRow: 4 },
       { width: 1, height: 1 },
     );
-    this.views.push(tex.createView());
+    this.defaultView = tex.createView();
+    this.views.push(this.defaultView);
   }
 
   /**
@@ -36,6 +38,11 @@ export class TextureTable {
   }
 
   getViews(): GPUTextureView[] {
-    return this.views;
+    // WebGPU 纹理数组绑定通常要求提供完整 count；这里用默认纹理补齐
+    const result = new Array<GPUTextureView>(this.capacity);
+    for (let i = 0; i < this.capacity; i++) {
+      result[i] = this.views[i] ?? this.defaultView;
+    }
+    return result;
   }
 }

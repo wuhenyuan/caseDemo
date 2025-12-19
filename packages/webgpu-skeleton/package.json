@@ -8,5 +8,7 @@
     "src"
   ],
   "dependencies": {},
-  "devDependencies": {}
+  "devDependencies": {
+    "@webgpu/types": "0.1.66"
+  }
 }

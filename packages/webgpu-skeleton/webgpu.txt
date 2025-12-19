@@ -1,42 +1,69 @@
-阶段 1：几何与材质基础
+0）先定“对齐契约”（必须一致，否则后面都偏）
 
-资产链路：接入离线 meshlet 生成/合并，支持多 mesh、多实例；动态缓冲扩容。
-顶点/属性获取：优化 vertex pulling 或专用 vertex/index buffer；支持法线/切线/UV/UV1。
-材质体系：PBR 材质表（BaseColor/Metalness/Roughness/Normal/AO/Emissive/Clearcoat…），贴图绑定表/数组（sRGB 采样）。
-阶段 2：GBuffer 与着色
-4. 完整 GBuffer：法线+MR、Albedo+AO、Emissive、Velocity、Depth；写入规则统一。
-5. PBR 着色 pass：使用 GBuffer + 材质 + 光照 + 阴影 + 环境，输出 HDR 颜色。
-6. 可见性缓冲消费：mesh/tri id → meshMeta → 材质/顶点属性，生成 GBuffer 或直接光照（visibility-buffer/deferred）。
+深度/投影：对齐参考库的 reverse‑Z（参考里 raster 深度 depthCompare: "greater"），以及 NDC→深度映射规则。
+HZB 语义：HZB mip 的构建方式（min/max）、采样 mip 的选择、query_depth_from_screen_space_bb 的符号约定要跟 reverse‑Z 一致。
+色彩空间：贴图 sRGB/linear、HDR 管线、曝光/tonemap 的输入输出一致。
+坐标系：模型/世界/视图空间约定、法线切线空间（TBN）与贴图通道约定一致。
+1）基础架构对齐（对应参考的 RenderGraph + 资源系统）
 
-阶段 3：光照与阴影
-7. Clustered/Forward+：构建光源 cluster，输出 lookup/metadata。
-8. 阴影：实现 CSM/EVSM 等 shadow map，接入着色。
-9. 环境光：HDR 环境贴图 + PMREM（prefilter）+ IBL BRDF LUT。
+做一个简化版 RenderGraph（参考里的 zo + Xe/Sh/br/... 的功能）：
+资源 import/create/read/write、自动 pass 顺序/依赖、资源池复用（texture/buffer pooling）。
+transient uniform/SSBO 分配（参考里大量 allocateTransientValueBuffer 的用法）。
+Pipeline/BindGroup 缓存：避免每帧创建 pipeline/bindgroup（你现在还有不少动态创建）。
+统计与计时：实现参考的 A0（全局最大值/读回）+ qi GPU timers，作为“动态 buffer sizing”的基础。
+2）Scene/View 结构对齐（对应参考 SM / SN）
 
-阶段 4：屏幕空间与后效
-10. SSAO：基于 GBuffer/Depth/HZB 的 AO。
-11. SSR：利用 HZB + 法线 + 粗糙度做反射。
-12. TAA：历史颜色/深度/速度 + 抖动序列 + 置信度。
-13. Bloom/Tonemap：Bloom 链 + 曝光/色调映射。
+GPUSceneContext(SM)：把 CPU scene 打包成 GPU 资源并版本化更新
+instance buffer（transform、bounds、geometry/material id、lightmap uvs…）
+geometries metadata + attribute buffer（pos/normal/tangent/uv/uv1…）
+meshlet 数据（bounds、triangles、lookup）
+materials buffer + texture table（多贴图槽）
+（可选）TLAS/BLAS：给 SSR/探针/光追类 pass 用
+ViewContext(SN)：绑定 camera+scene 的每视图资源
+current/previous camera UBO、jitter、velocity 相关缓存
+HZB builder（iN）、视图 stats（Lt）等
+3）“可见性缓冲”路径对齐（参考核心：先可见性，后着色）
 
-阶段 5：透明管线
-14. 透明 GPU-driven：复用 meshlet/HZB 剔除链路，不清理 RT；排序或近似（weighted blended/OIT）。
-15. 混合规则：HDR 合成策略，处理与 SSR/SSAO 的兼容。
+参考库的核心是：Visibility Buffer（meshId/triId + depth） → 后续 PBR/GBuffer/后效
+你现在是“raster 直接写 GBuffer”，要对齐则需要：
+先实现/稳定：visibility pass（输出 triId/meshId + depth，reverse‑Z）。
+再实现：基于 visibility 的 GBuffer 重建或直接 shading（参考是后续很多 pass 依赖这种 ID 调度）。
+4）OpaqueRasterizer 完整对齐（参考 t4 的 GPU‑driven 主链）
+按参考顺序把 compute + indirect 串起来（这是“CPU 每帧一次提交”的关键）：
 
-阶段 6：全局光照（可选） 
-16. 光探针/LPV/DDGI：探针生成、辐照度写入/采样，缓存与动态灯光混合。
-17. 烘焙/缓存策略：探针/LPV 更新节奏与持久化。
+MeshCull（实例级视锥 + 以前帧 HZB）→ 输出 positive/maybe
+MeshletExpansion（stage1 batches + stage2 meshlets，dispatchIndirect）
+MeshletFilter 2-way（positive/maybe，基于以前帧 HZB）
+Meshlet→Triangles 展开（dispatchIndirect）
+TriangleFilter 2-way（positive/maybe，基于以前帧 HZB）
+Rasterize（只画 positive，clear targets）
+Build HZB（用本次 depth 构建当帧 HZB）
+对 maybe 走“Post”链：再 expansion/filter（改用当帧 HZB）→ Rasterize append（不 clear）
+全链路接入 A0 全局最大值：动态决定各阶段 buffer 容量与间接 dispatch 参数（对齐参考的“自适应容量/高性能”）
+5）GBuffer/PBR 对齐（参考的高质量材质与调度）
 
-阶段 7：性能与稳定性
-18. 统计/计数：GPU 计数读回、动态容量调整、时间戳查询。
-19. 资源池与生命周期：纹理/缓冲池、resize/重建策略，特性检测与降级。
-20. Debug/可视化：可见性计数、HZB、light cluster、阴影、GBuffer 等调试视图。
+补齐 GBuffer 格式与内容：albedo/ao、normal、metal/rough、emissive、depth、velocity（以及参考需要的其他通道）。
+材质系统对齐：贴图槽（BC/MR/Normal/Emissive/AO…）、因子、sRGB 采样、normal map 强度等。
+PBR 主 pass：读取 cluster lights + shadow + IBL，输出 HDR 颜色。
+输出链：曝光/tonemap（对齐参考参数/曲线），最后写到 swapchain。
+6）光照与阴影对齐（参考 Phase 3 核心）
 
-阶段 8：接口与集成
-21. Renderer API：initialize/resize/uploadScene/render 多视图支持；场景版本管理。
-22. 场景加载：GLTF/自定义格式，材质/纹理导入与 PBR 参数映射；meshlet/贴图缓存。
-23. 测试/基准：固定场景性能回归，视觉稳定性验证（TAA/SSR/SSAO），CI 脚本。
+Clustered lighting：构建 cluster lookup/data（GPU 或 CPU），PBR pass 用 cluster 索引取 lights。
+阴影：实现 directional CSM（或参考用法对应的 shadow pipeline），包含：
+shadow map 渲染（同样建议 render graph 管理）
+PCF/EVSM 等滤波策略（按参考一致）
+IBL：HDR 环境贴图 + 预滤波（PMREM/prefilter specular）+ BRDF LUT，并接入 PBR。
+7）后效链对齐（参考里 SSR/SSAO/TAA/Bloom 等）
 
+SSR：依赖 HZB/normal/roughness/velocity/previous color
+SSAO：依赖 depth/normal（可配合 HZB）
+TAA：历史缓存 + velocity + disocclusion（参考里有 occlusion_confidence/velocityConfidenceFactor 类逻辑）
+Bloom + 颜色校正
+8）透明管线对齐（参考 o4）
 
-先完成 Phase 1–3（材质/贴图表 + 完整 GBuffer + PBR 着色）
- → Phase 4（SSAO/SSR/TAA/Bloom） → Phase 2/5（阴影 + 透明） → Phase 6（LPV/探针，可选） → Phase 7/8（优化、工具、接口）。
+透明也走 GPU‑driven 剔除链（不 clear 目标，append 渲染），并处理混合/排序策略。
+9）工具与性能对齐（让它“像参考一样快/稳”）
+
+全面换成：渲染图资源池 + pipeline/bindgroup 缓存 + GPU timers + stats readback
+Debug 视图：HZB、visibility、clusters、shadow、GBuffer、各 pass 耗时/计数
+如果你确认要“一比一对齐”，我建议下一步从 第 0–4 步开始（先把 reverse‑Z + OpaqueRasterizer GPU 链对齐），这一步对后面的阴影/SSR/TAA/IBL 影响最大。你要我先按参考把 reverse‑Z + HZB 语义彻底改到一致，还是先搭出 RenderGraph（zo 类）+ OpaqueRasterizer(t4) 主链？

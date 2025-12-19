@@ -37,6 +37,7 @@ export interface MeshData {
 
 export interface SceneData {
   meshes: MeshData[];
+  lights?: SceneLights;
 }
 
 export interface CameraUniforms {
@@ -65,8 +66,16 @@ export interface DirectionalLightData {
   intensity: number;
 }
 
+export interface PointLightData {
+  position: Float32Array; // xyz
+  color: Float32Array; // rgb
+  intensity: number;
+  range: number;
+}
+
 export interface SceneLights {
-  directional: DirectionalLightData[];
+  directional?: DirectionalLightData[];
+  point?: PointLightData[];
 }
 
 /**

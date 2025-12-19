@@ -24,14 +24,26 @@ struct Camera {
 };
 
 @group(0) @binding(0) var<storage, read> meshletDefs : array<MeshletDef>;
-@group(0) @binding(1) var<storage, read> meshletBounds : array<vec4<f32>>; // packed as min.xyz/max.xyz (two vec4 per meshlet)
+// 每 meshlet: [minX,minY,minZ,maxX,maxY,maxZ] (6x f32)，紧密排列
+@group(0) @binding(1) var<storage, read> meshletBounds : array<f32>;
 @group(0) @binding(2) var<storage, read_write> outMask : array<u32>;
 @group(0) @binding(3) var<uniform> camera : Camera;
 @group(0) @binding(4) var hzbTex : texture_2d<f32>;
 
 fn load_bounds(idx: u32) -> Bounds {
-    let minv = meshletBounds[idx * 2u + 0u];
-    let maxv = meshletBounds[idx * 2u + 1u];
+    let base = idx * 6u;
+    let minv = vec4<f32>(
+        meshletBounds[base + 0u],
+        meshletBounds[base + 1u],
+        meshletBounds[base + 2u],
+        1.0
+    );
+    let maxv = vec4<f32>(
+        meshletBounds[base + 3u],
+        meshletBounds[base + 4u],
+        meshletBounds[base + 5u],
+        1.0
+    );
     return Bounds(minv, maxv);
 }
 

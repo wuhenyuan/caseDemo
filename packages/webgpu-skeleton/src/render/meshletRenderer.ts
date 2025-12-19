@@ -2,19 +2,23 @@ import { DeviceContext } from "../core/device.js";
 import { GBuffer, GBufferState } from "./gbuffer.js";
 import { HzbBuilder } from "./hzb.js";
 import { MeshletPipeline } from "./meshletPipeline.js";
-import { uploadMeshlets, MeshletBuffers, mergeMeshletSources } from "./meshletResources.js";
-import { CameraUniforms, MeshData, MeshletSource, SceneData } from "../scene/types.js";
-import { buildTrivialMeshlets } from "../scene/meshlet.js";
-import { PbrMaterial, uploadMaterials, createSolidTexture, MaterialGPU } from "./materials.js";
-import { TextureTable } from "./textures.js";
-import { uploadDirectionalLights, DirectionalLight } from "./lights.js";
+import {
+  invertMat4,
+  lookAtLH,
+  multiplyMat4,
+  orthoLH,
+  transformPointMat4,
+} from "../math/mat4.js";
+import { CameraUniforms, SceneData } from "../scene/types.js";
+import { GPUScene } from "../scene/gpuScene.js";
+import {
+  ClusterAssignPass,
+  CLUSTER_X,
+  CLUSTER_Y,
+  CLUSTER_Z,
+  MAX_LIGHTS_PER_CLUSTER,
+} from "./passes/clusterAssign.js";
 import { ShadingPass } from "./shadingPass.js";
-
-type BufferWithCount = { buffer: GPUBuffer; count: number };
-
-interface MeshMeta {
-  indexOffset: number; // 起始三角的索引位置（以 uint32 索引计数）
-}
 
 /**
  * Meshlet 驱动的渲染器：实例->meshlet->三角展开，使用 indirect draw。
@@ -28,23 +32,28 @@ export class MeshletRenderer {
   private hzbBuilder!: HzbBuilder;
   private hzbTexture: GPUTexture | null = null;
 
+  private scene!: GPUScene;
+  private sceneUploaded = false;
+
   private pipeline!: GPURenderPipeline;
   private meshletPipeline!: MeshletPipeline;
+  private clusterAssign!: ClusterAssignPass;
   private cameraBuffer!: GPUBuffer;
   private cameraBindGroup!: GPUBindGroup;
-  private shadingBindGroup!: GPUBindGroup;
+  private readonly invViewProj = new Float32Array(16);
+  private clusterParamsBuffer!: GPUBuffer;
+  private clusterLookupBuffer!: GPUBuffer;
+  private clusterDataBuffer!: GPUBuffer;
 
-  private vertices!: BufferWithCount;
-  private indices!: BufferWithCount;
-  private meshMeta!: GPUBuffer;
-  private meshlets!: MeshletBuffers;
-  private instanceMeshes!: GPUBuffer;
-  private instanceCount = 0;
-  private normalBuffer?: GPUBuffer;
-  private uvBuffer?: GPUBuffer;
-  private tangentBuffer?: GPUBuffer;
-  private uv1Buffer?: GPUBuffer;
-  private triIdBuffer!: GPUBuffer;
+  private shadowPipeline!: GPURenderPipeline;
+  private shadowVpBuffer!: GPUBuffer;
+  private shadowDepthTexture!: GPUTexture;
+  private shadowSampler!: GPUSampler;
+  private readonly shadowView = new Float32Array(16);
+  private readonly shadowProj = new Float32Array(16);
+  private readonly shadowVP = new Float32Array(16);
+  private readonly tmp3 = new Float32Array(3);
+  private shadowSize = 2048;
 
   // scratch
   private meshletDefs!: GPUBuffer;
@@ -54,19 +63,8 @@ export class MeshletRenderer {
   private triangleCounter!: GPUBuffer;
   private drawIndirect!: GPUBuffer;
 
-  // 材质与贴图
-  private materials!: MaterialGPU;
-  private textures: GPUTexture[] = [];
   private sampler!: GPUSampler;
   private shadingPass!: ShadingPass;
-  private textureTable!: TextureTable;
-  private dirLightsBuffer!: GPUBuffer;
-  // 纹理表（分槽）
-  private texBaseColor!: TextureTable;
-  private texMR!: TextureTable;
-  private texNormal!: TextureTable;
-  private texEmissive!: TextureTable;
-  private texAO!: TextureTable;
 
   async initialize(canvas: HTMLCanvasElement): Promise<void> {
     const context = canvas.getContext("webgpu");
@@ -84,11 +82,10 @@ export class MeshletRenderer {
     this.gbuffer = new GBuffer(this.deviceCtx.device);
     this.hzbBuilder = new HzbBuilder(this.deviceCtx.device);
     this.meshletPipeline = new MeshletPipeline(this.deviceCtx.device);
+    this.clusterAssign = new ClusterAssignPass(this.deviceCtx.device);
     this.shadingPass = new ShadingPass(this.deviceCtx.device);
-    this.createPipelines();
-    this.createCameraResources();
 
-    // 默认纹理/采样器
+    // 默认采样器（需先于 bind group 占位创建）
     this.sampler = this.deviceCtx.device.createSampler({
       magFilter: "linear",
       minFilter: "linear",
@@ -96,11 +93,46 @@ export class MeshletRenderer {
       addressModeU: "repeat",
       addressModeV: "repeat",
     });
-    this.texBaseColor = new TextureTable(this.deviceCtx.device, 16);
-    this.texMR = new TextureTable(this.deviceCtx.device, 16);
-    this.texNormal = new TextureTable(this.deviceCtx.device, 16);
-    this.texEmissive = new TextureTable(this.deviceCtx.device, 16);
-    this.texAO = new TextureTable(this.deviceCtx.device, 16);
+
+    this.scene = new GPUScene(this.deviceCtx.device, 16);
+
+    // clustered lighting buffers（固定容量，后续可对齐参考做动态 sizing）
+    this.clusterParamsBuffer = this.deviceCtx.device.createBuffer({
+      label: "cluster/params",
+      size: 16,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    });
+    this.clusterLookupBuffer = this.deviceCtx.device.createBuffer({
+      label: "cluster/lookup",
+      size: CLUSTER_X * CLUSTER_Y * CLUSTER_Z * 8,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    });
+    this.clusterDataBuffer = this.deviceCtx.device.createBuffer({
+      label: "cluster/data",
+      size: (1 + CLUSTER_X * CLUSTER_Y * CLUSTER_Z * MAX_LIGHTS_PER_CLUSTER) * 4,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    });
+
+    // shadow map（单方向光）
+    this.shadowVpBuffer = this.deviceCtx.device.createBuffer({
+      label: "shadow/lightVP",
+      size: 16 * 4,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    });
+    this.shadowDepthTexture = this.deviceCtx.device.createTexture({
+      label: "shadow/depth",
+      size: [this.shadowSize, this.shadowSize],
+      format: "depth32float",
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
+    });
+    this.shadowSampler = this.deviceCtx.device.createSampler({
+      compare: "less",
+      magFilter: "linear",
+      minFilter: "linear",
+    });
+
+    this.createPipelines();
+    this.createCameraResources();
   }
 
   resize(width: number, height: number): void {
@@ -111,78 +143,12 @@ export class MeshletRenderer {
   }
 
   uploadScene(scene: SceneData): void {
-    // 1) 几何合并并记录每个 mesh 的 index 偏移
-    const merged = mergeMeshesWithMeta(scene.meshes);
-    this.vertices = uploadVertexBuffer(this.deviceCtx.device, merged.vertices);
-    this.indices = uploadIndexBuffer(this.deviceCtx.device, merged.indices);
-    if (merged.normals) {
-      this.normalBuffer = uploadStorageFloat(this.deviceCtx.device, merged.normals, "normals");
-    }
-    if (merged.uvs) {
-      this.uvBuffer = uploadStorageFloat(this.deviceCtx.device, merged.uvs, "uvs");
-    }
-    if (merged.tangents) {
-      this.tangentBuffer = uploadStorageFloat(this.deviceCtx.device, merged.tangents, "tangents");
-    }
-    if (merged.uv1) {
-      this.uv1Buffer = uploadStorageFloat(this.deviceCtx.device, merged.uv1, "uv1");
-    }
-    this.meshMeta = uploadMeshMeta(this.deviceCtx.device, merged.meta);
+    this.scene.upload(scene);
+    this.sceneUploaded = true;
 
-    // 2) meshlet 数据（缺省则构建简易版本）
-    const meshletSources: MeshletSource[] = scene.meshes.map((m) =>
-      m.meshlets ?? buildTrivialMeshlets(m),
-    );
-    const mergedMeshlets = mergeMeshletSources(meshletSources);
-    this.meshlets = uploadMeshlets(this.deviceCtx.device, mergedMeshlets);
-
-    // 3) 实例列表（简单：每个 mesh 一个实例）
-    this.instanceCount = scene.meshes.length;
-    const instanceMeshIdx = new Uint32Array(this.instanceCount);
-    for (let i = 0; i < this.instanceCount; i++) instanceMeshIdx[i] = i;
-    this.instanceMeshes = uploadStorageUint(
-      this.deviceCtx.device,
-      instanceMeshIdx,
-      "instance-meshes",
-    );
-
-    // 4) 材质（目前：每个 mesh 一个材质）
-    // 4) 默认纹理填充
-    const white = createSolidTexture(this.deviceCtx.device, [1, 1, 1, 1]);
-    const mrDefault = createSolidTexture(this.deviceCtx.device, [0, 1, 0, 1]); // rough=1, metal=0
-    const normalDefault = createSolidTexture(this.deviceCtx.device, [0.5, 0.5, 1, 1]);
-    const black = createSolidTexture(this.deviceCtx.device, [0, 0, 0, 1]);
-    this.texBaseColor.addTexture(white);
-    this.texMR.addTexture(mrDefault);
-    this.texNormal.addTexture(normalDefault);
-    this.texEmissive.addTexture(black);
-    this.texAO.addTexture(white);
-
-    const materials: PbrMaterial[] = scene.meshes.map((m, idx) => ({
-      baseColorFactor: new Float32Array([1, 1, 1, 1]),
-      emissiveFactor: new Float32Array([0, 0, 0]),
-      metallicFactor: 0.0,
-      roughnessFactor: 1.0,
-      occlusionStrength: 1.0,
-      baseColorTexture: 0,
-      metallicRoughnessTexture: 0,
-      normalTexture: 0,
-      emissiveTexture: 0,
-      occlusionTexture: 0,
-    }));
-    this.materials = uploadMaterials(this.deviceCtx.device, materials);
-
-    // 5) 光源（简单：一个平行光）
-    const light: DirectionalLight = {
-      direction: new Float32Array([0.4, 1.0, 0.2]),
-      color: new Float32Array([1.0, 1.0, 1.0]),
-      intensity: 1.5,
-    };
-    this.dirLightsBuffer = uploadDirectionalLights(this.deviceCtx.device, [light]).buffer;
-
-    // 6) scratch 缓冲
-    const meshletCap = this.meshlets.meshletCount;
-    const triCap = meshletCap * this.meshlets.maxTrianglesPerMeshlet;
+    // scratch 缓冲
+    const meshletCap = this.scene.meshlets.meshletCount;
+    const triCap = meshletCap * this.scene.meshlets.maxTrianglesPerMeshlet;
     this.meshletDefs = this.deviceCtx.device.createBuffer({
       label: "scratch/meshletDefs",
       size: meshletCap * 8, // 2*u32
@@ -213,20 +179,10 @@ export class MeshletRenderer {
       size: 16,
       usage: GPUBufferUsage.INDIRECT | GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
     });
-    // triId buffer: 为每个三角写入三角 id
-    this.triIdBuffer = this.deviceCtx.device.createBuffer({
-      label: "scratch/triIds",
-      size: this.indices.count / 3 * 4,
-      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
-      mappedAtCreation: true,
-    });
-    const triArr = new Uint32Array(this.triIdBuffer.getMappedRange());
-    for (let i = 0; i < this.indices.count / 3; i++) triArr[i] = i;
-    this.triIdBuffer.unmap();
   }
 
   render(camera: CameraUniforms): void {
-    if (!this.meshlets) return;
+    if (!this.sceneUploaded) return;
 
     const width = this.canvas.width;
     const height = this.canvas.height;
@@ -234,15 +190,27 @@ export class MeshletRenderer {
     if (!this.hzbTexture) this.hzbTexture = this.hzbBuilder.createTarget(width, height);
 
     this.updateCamera(camera);
+    // clear cluster allocator
+    this.deviceCtx.device.queue.writeBuffer(this.clusterDataBuffer, 0, new Uint32Array([0]));
 
     const encoder = this.deviceCtx.device.createCommandEncoder({ label: "frame" });
+
+    // clustered light assignment（本帧光照使用）
+    this.clusterAssign.dispatch(
+      encoder,
+      this.cameraBuffer,
+      this.clusterParamsBuffer,
+      this.scene.pointLights,
+      this.clusterLookupBuffer,
+      this.clusterDataBuffer,
+    );
 
     // 1) meshlet 管线：展开 + 剔除 + 三角展开
     this.meshletPipeline.run({
       encoder,
-      meshlets: this.meshlets,
-      instanceMeshesBuffer: this.instanceMeshes,
-      instanceCount: this.instanceCount,
+      meshlets: this.scene.meshlets,
+      instanceMeshesBuffer: this.scene.instanceMeshes,
+      instanceCount: this.scene.instanceCount,
       cameraBuffer: this.cameraBuffer,
       hzbTexture: this.hzbTexture!, // 使用上一帧 HZB
       scratch: {
@@ -266,9 +234,9 @@ export class MeshletRenderer {
     // 5) 使用更新后的 HZB 再跑一次（改善首帧剔除），不清屏直接追加
     this.meshletPipeline.run({
       encoder,
-      meshlets: this.meshlets,
-      instanceMeshesBuffer: this.instanceMeshes,
-      instanceCount: this.instanceCount,
+      meshlets: this.scene.meshlets,
+      instanceMeshesBuffer: this.scene.instanceMeshes,
+      instanceCount: this.scene.instanceCount,
       cameraBuffer: this.cameraBuffer,
       hzbTexture: this.hzbTexture!, // 当前帧 HZB
       scratch: {
@@ -282,6 +250,9 @@ export class MeshletRenderer {
     writeDrawIndirect(this.deviceCtx.device, encoder, this.drawIndirect, this.triangleCounter);
     this.drawGBufferPass(encoder, gb, false);
 
+    // 5.5) shadow map（使用最终 triangleDefs/drawIndirect）
+    this.drawShadowPass(encoder);
+
     // 6) 光照合成到 hdrColor
     this.drawShadingPass(encoder, gb);
 
@@ -290,30 +261,43 @@ export class MeshletRenderer {
 
   private createPipelines(): void {
     const device = this.deviceCtx.device;
-    const shaderVert = /* wgsl */ `
+    const shader = /* wgsl */ `
 struct Camera {
     model : mat4x4<f32>,
     viewProj : mat4x4<f32>,
     cameraPos : vec4<f32>,
     prevViewProj : mat4x4<f32>,
 };
+
 struct TriangleDef {
     meshIndex: u32,
     triIndex: u32,
 };
+
 struct MeshMeta {
     indexOffset: u32,
+};
+
+struct Material {
+    baseColorFactor: vec4<f32>,
+    emissiveFactor: vec4<f32>,
+    mro: vec4<f32>, // metallic, roughness, occlusion, unused
+    tex0: vec4<u32>,
+    tex1: vec4<u32>,
 };
 
 @group(0) @binding(0) var<uniform> camera : Camera;
 @group(0) @binding(1) var<storage, read> triangleDefs : array<TriangleDef>;
 @group(0) @binding(2) var<storage, read> meshMeta : array<MeshMeta>;
 @group(0) @binding(3) var<storage, read> indices : array<u32>;
-@group(0) @binding(4) var<storage, read> positions : array<vec3<f32>>;
-@group(0) @binding(5) var<storage, read> normals : array<vec3<f32>>;
-@group(0) @binding(6) var<storage, read> tangents : array<vec4<f32>>;
-@group(0) @binding(7) var<storage, read> uvs : array<vec2<f32>>;
-@group(0) @binding(8) var<storage, read> uv1s : array<vec2<f32>>;
+
+// 紧密排列的属性流（按 f32 存，和参考库 geometry_attribute_data 思路一致）
+@group(0) @binding(4) var<storage, read> positions : array<f32>; // xyz
+@group(0) @binding(5) var<storage, read> normals : array<f32>; // xyz
+@group(0) @binding(6) var<storage, read> tangents : array<f32>; // xyzw
+@group(0) @binding(7) var<storage, read> uvs : array<f32>; // uv
+@group(0) @binding(8) var<storage, read> uv1s : array<f32>; // uv1（暂未用）
+
 @group(0) @binding(9) var<storage, read> materials : array<Material>;
 @group(0) @binding(10) var baseColorTex : array<texture_2d<f32>, 16>;
 @group(0) @binding(11) var metallicRoughnessTex : array<texture_2d<f32>, 16>;
@@ -321,58 +305,82 @@ struct MeshMeta {
 @group(0) @binding(13) var emissiveTex : array<texture_2d<f32>, 16>;
 @group(0) @binding(14) var occlusionTex : array<texture_2d<f32>, 16>;
 @group(0) @binding(15) var samp : sampler;
-@group(0) @binding(16) var<storage, read> triIds : array<u32>;
+
+fn read_position(vertex_id: u32) -> vec3<f32> {
+    let base = vertex_id * 3u;
+    return vec3<f32>(
+        positions[base + 0u],
+        positions[base + 1u],
+        positions[base + 2u],
+    );
+}
+
+fn read_normal(vertex_id: u32) -> vec3<f32> {
+    let base = vertex_id * 3u;
+    return vec3<f32>(
+        normals[base + 0u],
+        normals[base + 1u],
+        normals[base + 2u],
+    );
+}
+
+fn read_tangent(vertex_id: u32) -> vec4<f32> {
+    let base = vertex_id * 4u;
+    return vec4<f32>(
+        tangents[base + 0u],
+        tangents[base + 1u],
+        tangents[base + 2u],
+        tangents[base + 3u],
+    );
+}
+
+fn read_uv(vertex_id: u32) -> vec2<f32> {
+    let base = vertex_id * 2u;
+    return vec2<f32>(uvs[base + 0u], uvs[base + 1u]);
+}
+
+fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
+    return pow(c, vec3<f32>(2.2));
+}
 
 struct VSOut {
     @builtin(position) position : vec4<f32>,
     @location(0) clipCurr : vec4<f32>,
     @location(1) clipPrev : vec4<f32>,
     @location(2) @interpolate(flat) triId : u32,
-    @location(3) worldPos : vec3<f32>,
-    @location(4) normal : vec3<f32>,
-    @location(5) @interpolate(flat) meshIndex : u32,
-    @location(6) uv : vec2<f32>,
-    @location(7) tangent : vec4<f32>,
+    @location(3) normal : vec3<f32>,
+    @location(4) @interpolate(flat) meshIndex : u32,
+    @location(5) uv : vec2<f32>,
+    @location(6) tangent : vec4<f32>,
 };
 
 @vertex
-fn main(@builtin(vertex_index) vid : u32) -> VSOut {
-    let triId = vid / 3u;
+fn vs_main(@builtin(vertex_index) vid : u32) -> VSOut {
+    let triListIndex = vid / 3u;
     let corner = vid % 3u;
-    let tri = triangleDefs[triId];
+    let tri = triangleDefs[triListIndex];
     let meta = meshMeta[tri.meshIndex];
     let idx = indices[meta.indexOffset + tri.triIndex * 3u + corner];
-    let pos = positions[idx];
-    let nrm = normals[idx];
-    let tng = tangents[idx];
-    let uv = uvs[idx];
+
+    let pos = read_position(idx);
+    let nrm = read_normal(idx);
+    let tng = read_tangent(idx);
+    let uv = read_uv(idx);
 
     var out : VSOut;
-    let world = camera.model * vec4(pos, 1.0);
+    let world = camera.model * vec4<f32>(pos, 1.0);
     let clipCurr = camera.viewProj * world;
     let clipPrev = camera.prevViewProj * world;
     out.position = clipCurr;
     out.clipCurr = clipCurr;
     out.clipPrev = clipPrev;
-    out.triId = triIds[tri.triIndex];
-    out.worldPos = world.xyz;
+    out.triId = tri.triIndex;
     out.normal = nrm;
     out.meshIndex = tri.meshIndex;
     out.uv = uv;
     out.tangent = tng;
     return out;
 }
-`;
-
-    const shaderFrag = /* wgsl */ `
-struct Material {
-    baseColorFactor: vec4<f32>;
-    emissiveFactor: vec4<f32>;
-    mro: vec4<f32>; // metallic, roughness, occlusion, unused
-    tex0: vec4<u32>;
-    tex1: vec4<u32>;
-};
-
 
 struct FSOut {
     @location(0) gAlbedoAo : vec4<f32>,
@@ -384,55 +392,62 @@ struct FSOut {
 };
 
 @fragment
-fn main(
+fn fs_main(
     @location(0) clipCurr : vec4<f32>,
     @location(1) clipPrev : vec4<f32>,
-    @location(2) triId : u32,
-    @location(3) worldPos : vec3<f32>,
-    @location(4) normal : vec3<f32>,
-    @location(5) meshIndex : u32,
-    @location(6) uv : vec2<f32>,
-    @location(7) tangent : vec4<f32>
+    @location(2) @interpolate(flat) triId : u32,
+    @location(3) normal : vec3<f32>,
+    @location(4) @interpolate(flat) meshIndex : u32,
+    @location(5) uv : vec2<f32>,
+    @location(6) tangent : vec4<f32>
 ) -> FSOut {
     let mat = materials[meshIndex];
+
+    // BaseColor（假设纹理为 sRGB 输入）
     let bcIdx = mat.tex0.x;
     let albedoSample = textureSample(baseColorTex[bcIdx], samp, uv);
-    let albedo = mat.baseColorFactor.rgb * albedoSample.rgb;
+    let albedo = mat.baseColorFactor.rgb * srgb_to_linear(albedoSample.rgb);
+
+    // MRO
     let ao = mat.mro.z;
     var roughness = mat.mro.y;
     var metallic = mat.mro.x;
     var emissive = mat.emissiveFactor.rgb;
-    // MR 贴图：假设 R=Occlusion (或未用), G=Roughness, B=Metallic
+
+    // MR 贴图：G=Roughness, B=Metallic
     let mrIdx = mat.tex0.y;
     let mrSample = textureSample(metallicRoughnessTex[mrIdx], samp, uv).rgb;
     roughness = clamp(mrSample.g * roughness, 0.04, 1.0);
     metallic = clamp(mrSample.b * metallic, 0.0, 1.0);
+
     // Occlusion
     let occIdx = mat.tex1.x;
     let occSample = textureSample(occlusionTex[occIdx], samp, uv).r;
     let aoCombined = ao * occSample;
-    // 法线贴图
+
+    // Normal map
     let nIdx = mat.tex0.z;
     let nSample = textureSample(normalTex[nIdx], samp, uv).xyz * 2.0 - 1.0;
-    let T = normalize(tangent.xyz);
-    let B = normalize(cross(normal, T) * tangent.w);
     let N = normalize(normal);
+    let T = normalize(tangent.xyz);
+    let B = normalize(cross(N, T) * tangent.w);
     let tbn = mat3x3<f32>(T, B, N);
     let worldNormal = normalize(tbn * nSample);
-    // Emissive
+
+    // Emissive（假设纹理为 sRGB 输入）
     let eIdx = mat.tex0.w;
     let eSample = textureSample(emissiveTex[eIdx], samp, uv).rgb;
-    emissive = emissive + eSample;
+    emissive = emissive + srgb_to_linear(eSample);
 
-    var out : FSOut;
     // 速度（屏幕空间）
     let currNdc = clipCurr.xy / clipCurr.w;
     let prevNdc = clipPrev.xy / clipPrev.w;
     let vel = (currNdc - prevNdc) * 0.5; // [-1,1] -> [-0.5,0.5]
 
-    out.gAlbedoAo = vec4(albedo, aoCombined);
-    out.gNormalRoughness = vec4(normalize(worldNormal), roughness);
-    out.gEmissiveMetal = vec4(emissive, metallic);
+    var out : FSOut;
+    out.gAlbedoAo = vec4<f32>(albedo, aoCombined);
+    out.gNormalRoughness = vec4<f32>(worldNormal, roughness);
+    out.gEmissiveMetal = vec4<f32>(emissive, metallic);
     out.outMesh = meshIndex;
     out.outTri = triId;
     out.velocity = vel;
@@ -440,14 +455,18 @@ fn main(
 }
 `;
 
+    const module = device.createShaderModule({ code: shader });
+
     this.pipeline = device.createRenderPipeline({
       label: "meshlet-gbuffer",
       layout: "auto",
       vertex: {
-        module: device.createShaderModule({ code: shaderVert }),
+        module,
+        entryPoint: "vs_main",
       },
       fragment: {
-        module: device.createShaderModule({ code: shaderFrag }),
+        module,
+        entryPoint: "fs_main",
         targets: [
           { format: "rgba16float" }, // Albedo+AO
           { format: "rgba16float" }, // Normal+Roughness
@@ -458,7 +477,72 @@ fn main(
         ],
       },
       primitive: { topology: "triangle-list", cullMode: "none" },
-      depthStencil: { format: "depth32float", depthWriteEnabled: true, depthCompare: "less" },
+      // 对齐参考实现：reverse-Z
+      depthStencil: { format: "depth32float", depthWriteEnabled: true, depthCompare: "greater" },
+    });
+
+    const shadowShader = /* wgsl */ `
+struct Camera {
+    model : mat4x4<f32>,
+    viewProj : mat4x4<f32>,
+    cameraPos : vec4<f32>,
+    prevViewProj : mat4x4<f32>,
+    invViewProj : mat4x4<f32>,
+    deviceDepthToView : vec4<f32>,
+};
+
+struct TriangleDef {
+    meshIndex: u32,
+    triIndex: u32,
+};
+
+struct MeshMeta {
+    indexOffset: u32,
+};
+
+@group(0) @binding(0) var<uniform> lightVP : mat4x4<f32>;
+@group(0) @binding(1) var<uniform> camera : Camera;
+@group(0) @binding(2) var<storage, read> triangleDefs : array<TriangleDef>;
+@group(0) @binding(3) var<storage, read> meshMeta : array<MeshMeta>;
+@group(0) @binding(4) var<storage, read> indices : array<u32>;
+@group(0) @binding(5) var<storage, read> positions : array<f32>;
+
+fn read_position(vertex_id: u32) -> vec3<f32> {
+    let base = vertex_id * 3u;
+    return vec3<f32>(
+        positions[base + 0u],
+        positions[base + 1u],
+        positions[base + 2u],
+    );
+}
+
+@vertex
+fn vs_main(@builtin(vertex_index) vid : u32) -> @builtin(position) vec4<f32> {
+    let triListIndex = vid / 3u;
+    let corner = vid % 3u;
+    let tri = triangleDefs[triListIndex];
+    let meta = meshMeta[tri.meshIndex];
+    let idx = indices[meta.indexOffset + tri.triIndex * 3u + corner];
+    let pos = read_position(idx);
+    let world = camera.model * vec4<f32>(pos, 1.0);
+    return lightVP * world;
+}
+`;
+
+    const shadowModule = device.createShaderModule({ code: shadowShader });
+    this.shadowPipeline = device.createRenderPipeline({
+      label: "shadow-map",
+      layout: "auto",
+      vertex: { module: shadowModule, entryPoint: "vs_main" },
+      primitive: { topology: "triangle-list", cullMode: "none" },
+      depthStencil: {
+        format: "depth32float",
+        depthWriteEnabled: true,
+        depthCompare: "less",
+        depthBias: 2,
+        depthBiasSlopeScale: 2,
+        depthBiasClamp: 0,
+      },
     });
   }
 
@@ -466,7 +550,7 @@ fn main(
     const device = this.deviceCtx.device;
     this.cameraBuffer = device.createBuffer({
       label: "camera",
-      size: 52 * 4, // model(16)+viewProj(16)+cameraPos(4)+prevViewProj(16)
+      size: 72 * 4, // model(16)+viewProj(16)+cameraPos(4)+prevViewProj(16)+invViewProj(16)+deviceDepthToView(4)
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
     // 占位绑定将在 drawGBufferPass 中重建
@@ -482,54 +566,201 @@ fn main(
         { binding: 6, resource: { buffer: device.createBuffer({ label: "tmp", size: 16, usage: GPUBufferUsage.STORAGE }) } },
         { binding: 7, resource: { buffer: device.createBuffer({ label: "tmp", size: 8, usage: GPUBufferUsage.STORAGE }) } },
         { binding: 8, resource: { buffer: device.createBuffer({ label: "tmp", size: 8, usage: GPUBufferUsage.STORAGE }) } },
-        { binding: 9, resource: { buffer: device.createBuffer({ label: "tmp", size: 64, usage: GPUBufferUsage.STORAGE }) } },
-        { binding: 10, resource: [createSolidTexture(device, [1,1,1,1]).createView()] },
-        { binding: 11, resource: [createSolidTexture(device, [1,1,1,1]).createView()] },
-        { binding: 12, resource: [createSolidTexture(device, [1,1,1,1]).createView()] },
-        { binding: 13, resource: [createSolidTexture(device, [1,1,1,1]).createView()] },
-        { binding: 14, resource: [createSolidTexture(device, [1,1,1,1]).createView()] },
+        { binding: 9, resource: { buffer: device.createBuffer({ label: "tmp", size: 80, usage: GPUBufferUsage.STORAGE }) } },
+        { binding: 10, resource: this.scene.texBaseColor.getViews() as any },
+        { binding: 11, resource: this.scene.texMR.getViews() as any },
+        { binding: 12, resource: this.scene.texNormal.getViews() as any },
+        { binding: 13, resource: this.scene.texEmissive.getViews() as any },
+        { binding: 14, resource: this.scene.texAO.getViews() as any },
         { binding: 15, resource: this.sampler },
-        { binding: 16, resource: { buffer: device.createBuffer({ label: "tmp", size: 4, usage: GPUBufferUsage.STORAGE }) } },
       ],
     });
   }
 
   private updateCamera(camera: CameraUniforms): void {
-    const data = new Float32Array(52);
+    const data = new Float32Array(72);
     data.set(camera.model, 0);
     data.set(camera.viewProj, 16);
     data.set(camera.cameraPos, 32);
     data.set(camera.prevViewProj, 36);
+
+    if (!invertMat4(this.invViewProj, camera.viewProj)) {
+      this.invViewProj.fill(0);
+      this.invViewProj[0] = 1;
+      this.invViewProj[5] = 1;
+      this.invViewProj[10] = 1;
+      this.invViewProj[15] = 1;
+    }
+    data.set(this.invViewProj, 52);
+
+    // 计算 near/far（reverse-Z：device z=1 是 near，z=0 是 far），用于 view depth 与 clustered 参数
+    const camPos = camera.cameraPos;
+    const nearWorld = unprojectNdcCenter(this.invViewProj, 1.0);
+    const farWorld = unprojectNdcCenter(this.invViewProj, 0.0);
+    const fx = nearWorld[0] - camPos[0];
+    const fy = nearWorld[1] - camPos[1];
+    const fz = nearWorld[2] - camPos[2];
+    const fl = Math.hypot(fx, fy, fz);
+
+    let nearDepth = 0.1;
+    let farDepth = 1000.0;
+    if (Number.isFinite(fl) && fl > 1e-6) {
+      const invFl = 1.0 / fl;
+      const fwdX = fx * invFl;
+      const fwdY = fy * invFl;
+      const fwdZ = fz * invFl;
+      const ffarX = farWorld[0] - camPos[0];
+      const ffarY = farWorld[1] - camPos[1];
+      const ffarZ = farWorld[2] - camPos[2];
+      nearDepth = fl;
+      farDepth = ffarX * fwdX + ffarY * fwdY + ffarZ * fwdZ;
+      if (!Number.isFinite(farDepth) || farDepth <= nearDepth + 1e-4) {
+        farDepth = nearDepth + 1000.0;
+      }
+    }
+
+    const t = Math.min(nearDepth, farDepth);
+    const r = Math.max(nearDepth, farDepth);
+    const denom = Math.max(r - t, 1e-6);
+    const B = t / denom;
+    const A = (r * t) / denom;
+    data.set([B, A, 0, 0], 68);
+
+    // clustered 参数（对齐参考：VL()）
+    const nearBias = t + 0.2;
+    const c = (r - nearBias * Math.pow(2, (CLUSTER_Z - 1) / 4.06)) / (r - nearBias);
+    const x = (1 - c) / nearBias;
+    this.deviceCtx.device.queue.writeBuffer(
+      this.clusterParamsBuffer,
+      0,
+      new Float32Array([x, c, 4.06, this.scene.pointLightCount]),
+    );
+
+    // 方向光 shadow VP（单张 shadow map，基于相机视锥包围盒）
+    const dirLight = this.scene.primaryDirectionalLight;
+    if (dirLight) {
+      let lx = dirLight.direction[0];
+      let ly = dirLight.direction[1];
+      let lz = dirLight.direction[2];
+      const ll = Math.hypot(lx, ly, lz);
+      if (ll > 1e-6) {
+        lx /= ll;
+        ly /= ll;
+        lz /= ll;
+      } else {
+        lx = 0;
+        ly = -1;
+        lz = 0;
+      }
+
+      // 相机视锥 8 corners（world）
+      const cornersNdc: Array<[number, number, number]> = [
+        [-1, 1, 1],
+        [1, 1, 1],
+        [-1, -1, 1],
+        [1, -1, 1],
+        [-1, 1, 0],
+        [1, 1, 0],
+        [-1, -1, 0],
+        [1, -1, 0],
+      ];
+
+      let cx = 0;
+      let cy = 0;
+      let cz = 0;
+      const worldCorners = new Array<[number, number, number]>(8);
+      for (let i = 0; i < 8; i++) {
+        const ndc = cornersNdc[i];
+        transformPointMat4(this.tmp3, this.invViewProj, ndc[0], ndc[1], ndc[2]);
+        const wx = this.tmp3[0];
+        const wy = this.tmp3[1];
+        const wz = this.tmp3[2];
+        worldCorners[i] = [wx, wy, wz];
+        cx += wx;
+        cy += wy;
+        cz += wz;
+      }
+      cx /= 8;
+      cy /= 8;
+      cz /= 8;
+
+      // 选择 up，避免与光线方向共线
+      let upX = 0;
+      let upY = 1;
+      let upZ = 0;
+      const dotUp = Math.abs(lx * upX + ly * upY + lz * upZ);
+      if (dotUp > 0.99) {
+        upX = 1;
+        upY = 0;
+        upZ = 0;
+      }
+
+      const eye = new Float32Array([cx - lx * r, cy - ly * r, cz - lz * r]);
+      const target = new Float32Array([cx, cy, cz]);
+      const up = new Float32Array([upX, upY, upZ]);
+      lookAtLH(this.shadowView, eye, target, up);
+
+      let minX = Number.POSITIVE_INFINITY;
+      let minY = Number.POSITIVE_INFINITY;
+      let minZ = Number.POSITIVE_INFINITY;
+      let maxX = Number.NEGATIVE_INFINITY;
+      let maxY = Number.NEGATIVE_INFINITY;
+      let maxZ = Number.NEGATIVE_INFINITY;
+      for (let i = 0; i < 8; i++) {
+        const wc = worldCorners[i];
+        transformPointMat4(this.tmp3, this.shadowView, wc[0], wc[1], wc[2]);
+        minX = Math.min(minX, this.tmp3[0]);
+        minY = Math.min(minY, this.tmp3[1]);
+        minZ = Math.min(minZ, this.tmp3[2]);
+        maxX = Math.max(maxX, this.tmp3[0]);
+        maxY = Math.max(maxY, this.tmp3[1]);
+        maxZ = Math.max(maxZ, this.tmp3[2]);
+      }
+
+      const padXY = 0.5;
+      const padZ = 5.0;
+      orthoLH(
+        this.shadowProj,
+        minX - padXY,
+        maxX + padXY,
+        minY - padXY,
+        maxY + padXY,
+        minZ - padZ,
+        maxZ + padZ,
+      );
+      multiplyMat4(this.shadowVP, this.shadowProj, this.shadowView);
+      this.deviceCtx.device.queue.writeBuffer(this.shadowVpBuffer, 0, this.shadowVP);
+    }
+
     this.deviceCtx.device.queue.writeBuffer(this.cameraBuffer, 0, data.buffer);
   }
 
   private drawGBufferPass(encoder: GPUCommandEncoder, gb: GBufferState, clear: boolean): void {
     // 更新绑定（triangleDefs/meshMeta/indices/positions）
-    const bcViews = this.texBaseColor.getViews();
-    const mrViews = this.texMR.getViews();
-    const nrmViews = this.texNormal.getViews();
-    const emiViews = this.texEmissive.getViews();
-    const aoViews = this.texAO.getViews();
+    const bcViews = this.scene.texBaseColor.getViews();
+    const mrViews = this.scene.texMR.getViews();
+    const nrmViews = this.scene.texNormal.getViews();
+    const emiViews = this.scene.texEmissive.getViews();
+    const aoViews = this.scene.texAO.getViews();
     this.cameraBindGroup = this.deviceCtx.device.createBindGroup({
       layout: this.pipeline.getBindGroupLayout(0),
       entries: [
         { binding: 0, resource: { buffer: this.cameraBuffer } },
         { binding: 1, resource: { buffer: this.triangleDefs } },
-        { binding: 2, resource: { buffer: this.meshMeta } },
-        { binding: 3, resource: { buffer: this.indices.buffer } },
-        { binding: 4, resource: { buffer: this.vertices.buffer } },
-        { binding: 5, resource: { buffer: this.normalBuffer ?? this.vertices.buffer } },
-        { binding: 6, resource: { buffer: this.tangentBuffer ?? this.vertices.buffer } },
-        { binding: 7, resource: { buffer: this.uvBuffer ?? this.vertices.buffer } },
-        { binding: 8, resource: { buffer: this.uv1Buffer ?? this.vertices.buffer } },
-        { binding: 9, resource: { buffer: this.materials.buffer } },
-        { binding: 10, resource: bcViews },
-        { binding: 11, resource: mrViews },
-        { binding: 12, resource: nrmViews },
-        { binding: 13, resource: emiViews },
-        { binding: 14, resource: aoViews },
+        { binding: 2, resource: { buffer: this.scene.meshMeta } },
+        { binding: 3, resource: { buffer: this.scene.indices.buffer } },
+        { binding: 4, resource: { buffer: this.scene.vertices.buffer } },
+        { binding: 5, resource: { buffer: this.scene.normals } },
+        { binding: 6, resource: { buffer: this.scene.tangents } },
+        { binding: 7, resource: { buffer: this.scene.uvs } },
+        { binding: 8, resource: { buffer: this.scene.uv1 } },
+        { binding: 9, resource: { buffer: this.scene.materials.buffer } },
+        { binding: 10, resource: bcViews as any },
+        { binding: 11, resource: mrViews as any },
+        { binding: 12, resource: nrmViews as any },
+        { binding: 13, resource: emiViews as any },
+        { binding: 14, resource: aoViews as any },
         { binding: 15, resource: this.sampler },
-        { binding: 16, resource: { buffer: this.triIdBuffer } },
       ],
     });
 
@@ -565,7 +796,8 @@ fn main(
         view: depthView,
         depthLoadOp: clear ? "clear" : "load",
         depthStoreOp: "store",
-        depthClearValue: 1.0,
+        // reverse-Z：清 0（最远）
+        depthClearValue: 0.0,
       },
     });
 
@@ -587,7 +819,14 @@ fn main(
       gb.velocity.createView(),
       this.sampler,
       this.cameraBuffer,
-      this.dirLightsBuffer,
+      this.scene.dirLights,
+      this.clusterParamsBuffer,
+      this.clusterLookupBuffer,
+      this.clusterDataBuffer,
+      this.scene.pointLights,
+      this.shadowDepthTexture.createView(),
+      this.shadowSampler,
+      this.shadowVpBuffer,
     );
 
     // blit 到 swapchain（简单复制）
@@ -611,7 +850,7 @@ fn main(
 struct VSOut { @builtin(position) pos : vec4<f32>, @location(0) uv : vec2<f32>; };
 @vertex fn vs_main(@builtin(vertex_index) vid:u32)->VSOut{
   var pos = array<vec2<f32>,3>(vec2(-1.0,-1.0), vec2(3.0,-1.0), vec2(-1.0,3.0));
-  var o:VSOut; o.pos=vec4(pos[vid],0,1); o.uv=pos[vid]*0.5+vec2(0.5); return o;
+  var o:VSOut; o.pos=vec4(pos[vid],0,1); o.uv=vec2(0.5*pos[vid].x+0.5, 0.5-0.5*pos[vid].y); return o;
 }
 @fragment fn fs_main(@location(0) uv:vec2<f32>)->@location(0) vec4<f32>{
   return vec4(textureSample(srcTex, samp, uv).rgb,1.0);
@@ -636,104 +875,51 @@ struct VSOut { @builtin(position) pos : vec4<f32>, @location(0) uv : vec2<f32>; 
     pass.draw(3);
     pass.end();
   }
-}
 
-function mergeMeshesWithMeta(meshes: MeshData[]): {
-  vertices: Float32Array;
-  indices: Uint32Array;
-  meta: MeshMeta[];
-  normals?: Float32Array;
-  uvs?: Float32Array;
-  tangents?: Float32Array;
-  uv1?: Float32Array;
-} {
-  let vertexCount = 0;
-  let indexCount = 0;
-  for (const m of meshes) {
-    vertexCount += m.vertices.length / 3;
-    indexCount += m.indices.length;
+  private drawShadowPass(encoder: GPUCommandEncoder): void {
+    if (!this.scene.primaryDirectionalLight) return;
+
+    const bindGroup = this.deviceCtx.device.createBindGroup({
+      layout: this.shadowPipeline.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: this.shadowVpBuffer } },
+        { binding: 1, resource: { buffer: this.cameraBuffer } },
+        { binding: 2, resource: { buffer: this.triangleDefs } },
+        { binding: 3, resource: { buffer: this.scene.meshMeta } },
+        { binding: 4, resource: { buffer: this.scene.indices.buffer } },
+        { binding: 5, resource: { buffer: this.scene.vertices.buffer } },
+      ],
+    });
+
+    const pass = encoder.beginRenderPass({
+      label: "shadow-pass",
+      colorAttachments: [],
+      depthStencilAttachment: {
+        view: this.shadowDepthTexture.createView(),
+        depthLoadOp: "clear",
+        depthStoreOp: "store",
+        depthClearValue: 1.0,
+      },
+    });
+    pass.setPipeline(this.shadowPipeline);
+    pass.setBindGroup(0, bindGroup);
+    pass.drawIndirect(this.drawIndirect, 0);
+    pass.end();
   }
-  const vertices = new Float32Array(vertexCount * 3);
-  const indices = new Uint32Array(indexCount);
-  const normals = meshes.some((m) => m.normals) ? new Float32Array(vertexCount * 3) : undefined;
-  const uvs = meshes.some((m) => m.uvs) ? new Float32Array(vertexCount * 2) : undefined;
-  const tangents = meshes.some((m) => m.tangents) ? new Float32Array(vertexCount * 4) : undefined;
-  const uv1 = meshes.some((m) => m.uv1) ? new Float32Array(vertexCount * 2) : undefined;
-  const meta: MeshMeta[] = [];
-
-  let vCursor = 0;
-  let iCursor = 0;
-  let currentVertexOffset = 0;
-  for (const m of meshes) {
-    const vCount = m.vertices.length / 3;
-    vertices.set(m.vertices, vCursor * 3);
-    if (normals && m.normals) normals.set(m.normals, vCursor * 3);
-    if (uvs && m.uvs) uvs.set(m.uvs, vCursor * 2);
-    if (tangents && m.tangents) tangents.set(m.tangents, vCursor * 4);
-    if (uv1 && m.uv1) uv1.set(m.uv1, vCursor * 2);
-    const indexOffset = iCursor;
-    for (let i = 0; i < m.indices.length; i++) {
-      indices[iCursor++] = m.indices[i] + currentVertexOffset;
-    }
-    meta.push({ indexOffset });
-    vCursor += vCount;
-    currentVertexOffset += vCount;
-  }
-  return { vertices, indices, meta, normals, uvs, tangents, uv1 };
 }
 
-function uploadVertexBuffer(device: GPUDevice, data: Float32Array): BufferWithCount {
-  const buf = device.createBuffer({
-    label: "meshlet/vertices",
-    size: data.byteLength,
-    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
-    mappedAtCreation: true,
-  });
-  new Float32Array(buf.getMappedRange()).set(data);
-  buf.unmap();
-  return { buffer: buf, count: data.length / 3 };
-}
-
-function uploadIndexBuffer(device: GPUDevice, data: Uint32Array): BufferWithCount {
-  const buf = device.createBuffer({
-    label: "meshlet/indices",
-    size: data.byteLength,
-    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
-    mappedAtCreation: true,
-  });
-  new Uint32Array(buf.getMappedRange()).set(data);
-  buf.unmap();
-  return { buffer: buf, count: data.length };
-}
-
-function uploadMeshMeta(device: GPUDevice, meta: MeshMeta[]): GPUBuffer {
-  const arr = new Uint32Array(meta.length);
-  meta.forEach((m, i) => (arr[i] = m.indexOffset));
-  return uploadStorageUint(device, arr, "meshlet/meta");
-}
-
-function uploadStorageFloat(device: GPUDevice, data: Float32Array, label: string): GPUBuffer {
-  const buf = device.createBuffer({
-    label,
-    size: data.byteLength,
-    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
-    mappedAtCreation: true,
-  });
-  new Float32Array(buf.getMappedRange()).set(data);
-  buf.unmap();
-  return buf;
-}
-
-function uploadStorageUint(device: GPUDevice, data: Uint32Array, label: string): GPUBuffer {
-  const buf = device.createBuffer({
-    label,
-    size: data.byteLength,
-    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
-    mappedAtCreation: true,
-  });
-  new Uint32Array(buf.getMappedRange()).set(data);
-  buf.unmap();
-  return buf;
+function unprojectNdcCenter(invViewProj: Float32Array, deviceZ: number): [number, number, number] {
+  const x = 0;
+  const y = 0;
+  const z = deviceZ;
+  const w = 1;
+  const m = invViewProj;
+  const ox = m[0] * x + m[4] * y + m[8] * z + m[12] * w;
+  const oy = m[1] * x + m[5] * y + m[9] * z + m[13] * w;
+  const oz = m[2] * x + m[6] * y + m[10] * z + m[14] * w;
+  const ow = m[3] * x + m[7] * y + m[11] * z + m[15] * w;
+  const invW = ow !== 0 ? 1 / ow : 0;
+  return [ox * invW, oy * invW, oz * invW];
 }
 
 function writeDrawIndirect(

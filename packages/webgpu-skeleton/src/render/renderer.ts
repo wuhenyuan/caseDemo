@@ -84,7 +84,7 @@ export class BasicRenderer {
       alphaMode: "opaque",
     });
 
-    this.gbuffer = new GBuffer(this.deviceCtx.device, this.deviceCtx.presentationFormat);
+    this.gbuffer = new GBuffer(this.deviceCtx.device);
     this.hzbBuilder = new HzbBuilder(this.deviceCtx.device);
 
     this.createPipelines();
@@ -171,7 +171,8 @@ export class BasicRenderer {
       primitive: { topology: "triangle-list", cullMode: "none" },
       depthStencil: {
         depthWriteEnabled: true,
-        depthCompare: "less",
+        // 对齐参考实现：reverse-Z
+        depthCompare: "greater",
         format: "depth32float",
       },
     });
@@ -201,7 +202,7 @@ export class BasicRenderer {
   private drawVisibilityPass(encoder: GPUCommandEncoder, gb: GBufferState): void {
     const colorView = this.context.getCurrentTexture().createView();
     const meshView = gb.visibilityMesh.createView();
-    const triView = gb.visibilityTriangle.createView();
+    const triView = gb.visibilityTri.createView();
     const depthView = gb.depth.createView();
 
     const pass = encoder.beginRenderPass({
@@ -230,7 +231,8 @@ export class BasicRenderer {
         view: depthView,
         depthLoadOp: "clear",
         depthStoreOp: "store",
-        depthClearValue: 1.0,
+        // reverse-Z：清 0（最远）
+        depthClearValue: 0.0,
       },
     });
 

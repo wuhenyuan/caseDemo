@@ -68,6 +68,7 @@ fn main(@builtin(global_invocation_id) gid : vec3<u32>) {
     let maxCoord = vec2<i32>(textureDimensions(depthTex)) - vec2<i32>(1);
     let base = vec2<i32>(gid.xy * 2u);
 
+    // reverse-Z: depth 越大越近
     var minDepth = 1.0;
     var maxDepth = 0.0;
     for (var y: i32 = 0; y < 2; y++) {
@@ -78,7 +79,8 @@ fn main(@builtin(global_invocation_id) gid : vec3<u32>) {
             maxDepth = max(maxDepth, d);
         }
     }
-    textureStore(outTex, vec2<i32>(gid.xy), vec4<f32>(minDepth, maxDepth, 0.0, 0.0));
+    // 约定：x = 区域最大深度(最近)，y = 区域最小深度(最远)
+    textureStore(outTex, vec2<i32>(gid.xy), vec4<f32>(maxDepth, minDepth, 0.0, 0.0));
 }
 `;
 
@@ -94,17 +96,18 @@ fn main(@builtin(global_invocation_id) gid : vec3<u32>) {
     let maxCoord = vec2<i32>(textureDimensions(inTex)) - vec2<i32>(1);
     let base = vec2<i32>(gid.xy * 2u);
 
-    var minDepth = 1.0;
+    // inTex: rg32float -> x=near(max), y=far(min)
     var maxDepth = 0.0;
+    var minDepth = 1.0;
     for (var y: i32 = 0; y < 2; y++) {
         for (var x: i32 = 0; x < 2; x++) {
             let coord = clamp(base + vec2<i32>(x, y), vec2<i32>(0), maxCoord);
-            let d = textureLoad(inTex, coord, 0).x;
-            minDepth = min(minDepth, d);
-            maxDepth = max(maxDepth, d);
+            let v = textureLoad(inTex, coord, 0);
+            maxDepth = max(maxDepth, v.x);
+            minDepth = min(minDepth, v.y);
         }
     }
-    textureStore(outTex, vec2<i32>(gid.xy), vec4<f32>(minDepth, maxDepth, 0.0, 0.0));
+    textureStore(outTex, vec2<i32>(gid.xy), vec4<f32>(maxDepth, minDepth, 0.0, 0.0));
 }
 `;
 
